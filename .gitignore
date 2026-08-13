@@ -9,6 +9,12 @@ env/
 # 下载产物
 downloads/
 
+# Cookie（含敏感登录凭证，勿提交）
+cookies.txt
+*cookies.txt
+cookie.json
+cookies.json
+
 # IDE / 编辑器
 .vscode/
 .idea/
