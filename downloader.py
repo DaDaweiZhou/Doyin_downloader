@@ -30,6 +30,101 @@ COOKIE_HINT = (
 DEFAULT_COOKIE_FILE = Path("cookies.txt")
 JSON_COOKIE_FILES = (Path("cookie.json"), Path("cookies.json"))
 
+# 网页播放器请求抖音详情接口时携带的完整参数。
+# 缺少这些参数时，接口只返回最高 720p 的流；带上后可解锁 1080p / 2K / 4K / 原画。
+_DOUYIN_DETAIL_QUERY = {
+    "device_platform": "webapp",
+    "aid": "6383",
+    "channel": "channel_pc_web",
+    "pc_client_type": "1",
+    "version_code": "190500",
+    "version_name": "19.5.0",
+    "cookie_enabled": "true",
+    "screen_width": "1920",
+    "screen_height": "1080",
+    "browser_language": "zh-CN",
+    "browser_platform": "Win32",
+    "browser_name": "Chrome",
+    "browser_version": "126.0.0.0",
+    "browser_online": "true",
+    "engine_name": "Blink",
+    "engine_version": "126.0.0.0",
+    "os_name": "Windows",
+    "os_version": "10",
+    "cpu_core_num": "16",
+    "device_memory": "8",
+    "platform": "PC",
+    "downlink": "10",
+    "effective_type": "4g",
+    "round_trip_time": "100",
+}
+
+
+def _patch_douyin_extractor() -> None:
+    """给 yt-dlp 的抖音提取器注入完整网页参数，解锁 4K / 原画清晰度。
+
+    原提取器请求详情接口时仅带 aweme_id，被抖音限制为最高 720p；
+    且其按 url_key 解析分辨率时只认 `数字+p`（如 1440p），不认 `4k`，
+    导致 4K 格式缺失宽高。这里一并修复。
+    """
+    try:
+        from yt_dlp.extractor.tiktok import DouyinIE
+        from yt_dlp.utils import ExtractorError, traverse_obj
+    except ImportError:
+        logger.warning("无法定位抖音提取器，保持 yt-dlp 默认清晰度。")
+        return
+
+    if getattr(DouyinIE, "_full_quality_patched", False):
+        return
+
+    def _apply_raw_dims(detail: dict, result: dict) -> None:
+        """从原始 bit_rate 补齐缺失的宽高（4K 的 url_key 为 `_4k_`，解析不出宽高）。"""
+        dims = {}
+        video_info = detail.get("video") or {}
+        for bitrate in video_info.get("bit_rate") or []:
+            gear = bitrate.get("gear_name")
+            play_addr = bitrate.get("play_addr") or {}
+            width, height = play_addr.get("width"), play_addr.get("height")
+            if gear and width and height:
+                dims[str(gear)] = (int(width), int(height))
+        if not dims:
+            return
+        for fmt in result.get("formats") or []:
+            format_id = str(fmt.get("format_id") or "").split("-")[0]
+            if format_id in dims and not (fmt.get("width") and fmt.get("height")):
+                fmt["width"], fmt["height"] = dims[format_id]
+
+    def _real_extract_full_quality(self, url):
+        video_id = self._match_id(url)
+        query = dict(_DOUYIN_DETAIL_QUERY)
+        query["aweme_id"] = video_id
+        detail = traverse_obj(
+            self._download_json(
+                "https://www.douyin.com/aweme/v1/web/aweme/detail/",
+                video_id,
+                "Downloading web detail JSON",
+                "Failed to download web detail JSON",
+                query=query,
+                fatal=False,
+            ),
+            ("aweme_detail", {dict}),
+        )
+        if not detail:
+            raise ExtractorError(
+                "Fresh cookies (not necessarily logged in) are needed",
+                expected=not self._get_cookies(self._WEBPAGE_HOST).get("s_v_web_id"),
+            )
+        result = self._parse_aweme_video_app(detail)
+        _apply_raw_dims(detail, result)
+        return result
+
+    DouyinIE._real_extract = _real_extract_full_quality
+    DouyinIE._full_quality_patched = True
+    logger.info("已为抖音提取器启用完整清晰度参数（最高可达 4K/原画）。")
+
+
+_patch_douyin_extractor()
+
 
 def _ensure_netscape_cookie_file(path: Path) -> Path | None:
     """若为 JSON Cookie 文件则转换为 Netscape 格式，返回可用的 cookies 文件路径。"""
@@ -191,6 +286,15 @@ def _build_ydl_opts(
         "noprogress": True,
         "quiet": True,
         "no_warnings": True,
+        "format_sort": ["res", "br", "codec", "size"],
+        # 抖音 CDN(douyinvod.com) 校验 Referer，缺失会返回 403；同时伪装浏览器 UA
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://www.douyin.com/",
+        },
         "progress_hooks": [_progress_hook],
         "postprocessor_hooks": [_pp_hook],
     }
